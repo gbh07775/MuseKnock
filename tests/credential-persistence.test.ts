@@ -222,7 +222,7 @@ test('a pairing retry saves the rotated credentials after a storage outage witho
     method: 'POST', headers: { Authorization: 'Bearer MCP_ADMIN_TOKEN-test', 'Content-Type': 'application/json' },
     body: JSON.stringify({ nodeId, sdkToken: 'mgst_' + 'A'.repeat(43), refreshToken: 'first' }),
   })
-  await worker.failCredentialWrites(2)
+  await worker.failCredentialWrites(4)
   assert.equal((await post()).status, 503)
   assert.equal((await post()).status, 204)
   assert.deepEqual(await begin(), { state: 'configured', verification: 'verified' })

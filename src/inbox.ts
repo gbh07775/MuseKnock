@@ -9,6 +9,7 @@ import { pollDiscord, type DiscordCheckpoint } from './discord.ts'
 import { sendSideChat, sideChatExists, type Vm } from './link/chat.ts'
 import { getMuseVms, MuseCredentialRejected, refreshMuseDevice } from './muse-account.ts'
 import { bootstrapDevice, museDeviceSchema, pairingFingerprint, sideChatId, type MuseDevice, type MuseDeviceBindings } from './muse-device.ts'
+import { accountScope, SlotManager } from './slot-manager.ts'
 import { DeliveryQueue, type HookEvent } from './store.ts'
 import type { BatchResult, Claim, Outcome } from './delivery.ts'
 
@@ -27,6 +28,7 @@ export class Inbox extends DurableObject<MuseBindings> {
   private device: MuseDevice | null
   private pairing: string | null
   private readonly credentials: CredentialStore
+  private readonly slotManager: SlotManager
   private credentialStorageReady = false
   private leaseLookup?: ReturnType<typeof getMuseVms>
   private activePoll?: Promise<void>
@@ -46,15 +48,24 @@ export class Inbox extends DurableObject<MuseBindings> {
           value.toLowerCase() === secret.toLowerCase(),
       )
     this.credentials = new CredentialStore(ctx.storage, reused ? undefined : secret)
+    this.slotManager = new SlotManager(ctx.storage, this.credentials)
     const bootstrap = bootstrapDevice(env)
     const activePairing = ctx.storage.kv.get<string>('active-pairing') ?? null
     this.device = bootstrap ?? null
     this.pairing = bootstrap === undefined ? activePairing : bootstrap && pairingFingerprint(bootstrap)
+    this.slotManager.initialize()
+    this.slotManager.migrateAccountScope(activePairing, env.MUSE_VM_ID)
     this.queue = this.deliveryQueue()
     ctx.blockConcurrencyWhile(async () => {
       try {
-        const saved = await this.credentials.initialize(this.pairing)
+        let saved = await this.credentials.initialize(this.pairing)
         if (this.pairing) {
+          const reconciled = await this.slotManager.reconcilePending(
+            `device:${this.pairing}`,
+            `pending:${this.pairing}`,
+            'slot_a',
+          )
+          if (reconciled) saved = reconciled
           if (saved) {
             if (bootstrap && saved.sdkToken !== bootstrap.sdkToken) {
               this.device = { nodeId: saved.nodeId, refreshToken: saved.refreshToken, sdkToken: bootstrap.sdkToken }
@@ -92,7 +103,7 @@ export class Inbox extends DurableObject<MuseBindings> {
   private deliveryQueue() {
     return new DeliveryQueue(
       this.ctx.storage,
-      this.pairing ? JSON.stringify([this.pairing, this.env.MUSE_VM_ID || null]) : null,
+      this.pairing ? accountScope(this.env.MUSE_VM_ID) : null,
       createCircuitBreaker(this.ctx.storage, this.env.CIRCUIT_BREAKER),
     )
   }
@@ -189,6 +200,7 @@ export class Inbox extends DurableObject<MuseBindings> {
       this.ctx.storage.kv.delete('settings-active')
       this.ctx.storage.kv.delete('active-pairing')
       this.queue.abandonPending()
+      this.slotManager.wipeAccountScope(accountScope(this.env.MUSE_VM_ID))
       this.device = null
       this.pairing = null
       this.leaseLookup = undefined
@@ -197,6 +209,7 @@ export class Inbox extends DurableObject<MuseBindings> {
       if (activeSession) await this.credentials.delete(`browser:${activeSession}`)
       if (previousPairing) {
         await this.credentials.delete(`device:${previousPairing}`)
+        await this.credentials.delete(`pending:${previousPairing}`)
         this.ctx.storage.kv.delete(`rejected:${previousPairing}`)
         this.ctx.storage.kv.delete(`lease-retry:${previousPairing}`)
       }
@@ -314,18 +327,17 @@ export class Inbox extends DurableObject<MuseBindings> {
   private async savePendingRotation() {
     const pending = this.unsavedRotation
     if (!pending) return
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        await this.credentials.put(`device:${pending.pairing}`, pending.device)
-      } catch {
-        continue
-      }
-      this.unsavedRotation = undefined
-      if (this.pairing === pending.pairing && this.device?.sdkToken === pending.device.sdkToken)
-        this.device = pending.device
-      return pending
-    }
-    throw new CredentialStoreError('Could not persist the updated device credentials')
+    await this.slotManager.persistRotationVerified(
+      `device:${pending.pairing}`,
+      `pending:${pending.pairing}`,
+      pending.device,
+      'slot_a',
+      'refresh',
+    )
+    this.unsavedRotation = undefined
+    if (this.pairing === pending.pairing && this.device?.sdkToken === pending.device.sdkToken)
+      this.device = pending.device
+    return pending
   }
 
   private async refreshAndSave(pairing: string, device: MuseDevice) {
@@ -635,5 +647,8 @@ export class Inbox extends DurableObject<MuseBindings> {
   }
   setFilter(source: string, types: string[]) {
     return this.queue.setFilter(source, types)
+  }
+  credentialDiagnostics(limit = 20) {
+    return this.slotManager.listEvents(limit)
   }
 }

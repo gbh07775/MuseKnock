@@ -11,6 +11,7 @@ type Storage = {
 
 type Records = {
   [pairing: `device:${string}`]: MuseDevice
+  [pending: `pending:${string}`]: MuseDevice
   [setup: `browser:${string}`]: BrowserSetupSession
   'bluesky-notifications.session': { fingerprint: string; session: BlueskySession }
 }

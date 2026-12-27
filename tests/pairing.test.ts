@@ -140,13 +140,16 @@ test('only the admin can provision a fresh Worker and an existing pairing surviv
         assert.equal((previous.structuredContent as Record<string, unknown>).reason, undefined)
         assert.equal((await post(admin, { ...candidate, refreshToken: 'late' })).status, 409)
       }
-      const status = await client.callTool({ name: 'get_setup_status' })
-      assert.deepEqual(status.structuredContent, {
-        deviceConfigured: true,
-        active: stage === 'restart' ? 'Notifications' : null,
-        ready: stage === 'restart',
-        credentialStorageReady: true,
-      })
+      const status = (await client.callTool({ name: 'get_setup_status' })).structuredContent as Record<string, unknown>
+      assert.deepEqual(
+        { deviceConfigured: status.deviceConfigured, active: status.active, ready: status.ready, credentialStorageReady: status.credentialStorageReady },
+        {
+          deviceConfigured: true,
+          active: stage === 'restart' ? 'Notifications' : null,
+          ready: stage === 'restart',
+          credentialStorageReady: true,
+        },
+      )
     } finally {
       await client.close()
       await worker.close()

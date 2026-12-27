@@ -17,8 +17,12 @@ type DeliveryControls = Pick<
   | 'getSetupStatus'
   | 'beginPairing'
   | 'createBrowserSetupLink'
+  | 'createStandbySetupLink'
   | 'createSettingsLink'
   | 'sendTestNotification'
+  | 'credentialDiagnostics'
+  | 'retryDeviceSlot'
+  | 'switchActiveSlot'
 >
 
 const readOnly = { readOnlyHint: true, openWorldHint: false }
@@ -98,6 +102,19 @@ export async function handleMcp(
       annotations: readOnly,
     },
     async () => result(await inbox.breakerStatus()),
+  )
+
+  server.registerTool(
+    'get_credential_diagnostics',
+    {
+      description:
+        'Read recent persisted credential rotation, reconcile, failover, and rejection diagnostic events (never contains tokens).',
+      inputSchema: {
+        limit: z.number().int().min(1).max(200).optional(),
+      },
+      annotations: readOnly,
+    },
+    async ({ limit }) => result({ events: await inbox.credentialDiagnostics(limit ?? 20) }),
   )
 
   if (role === 'recovery') {
@@ -217,6 +234,70 @@ export async function handleMcp(
             'Test notification rate limit reached. Retry in 60 seconds with the same request ID.',
           )
         return result(receipt)
+      },
+    )
+
+    server.registerTool(
+      'create_standby_setup_link',
+      {
+        description:
+          'Issue a one-use, ten-minute browser link to authorize or replenish a device slot (slot_a or slot_b) without resetting the Worker or stopping active delivery. Show the link only to the account owner.',
+        inputSchema: {
+          slot: z.enum(['slot_a', 'slot_b']).optional(),
+          sessionId: z.string().regex(sideChatId).optional(),
+        },
+        annotations: { readOnlyHint: false, openWorldHint: false },
+      },
+      async ({ slot, sessionId }) => {
+        const issued = await inbox.createStandbySetupLink(slot, sessionId)
+        if (issued.state !== 'issued') {
+          return failure(
+            issued.state === 'missing_sdk_token'
+              ? 'Set MUSE_SDK_TOKEN in the Worker secrets.'
+              : issued.state === 'invalid_side_chat'
+                ? 'Invalid side chat session ID.'
+                : 'Browser setup is unavailable. Check the Worker credential encryption key.',
+          )
+        }
+        return result({
+          url: new URL('/v1/setup/browser/' + issued.token, request.url).toString(),
+          expiresAt: new Date(issued.expiresAt).toISOString(),
+          nodeId: issued.nodeId,
+          slot: issued.slot,
+          ...(sessionId ? { sessionId } : {}),
+        })
+      },
+    )
+
+    server.registerTool(
+      'retry_device_slot',
+      {
+        description:
+          'Manually re-verify a suspect or rejected device slot (slot_a or slot_b) by attempting a refresh and clearing the rejection latch if valid.',
+        inputSchema: {
+          slot: z.enum(['slot_a', 'slot_b']),
+        },
+        annotations: { readOnlyHint: false, openWorldHint: true },
+      },
+      async ({ slot }) => {
+        const outcome = await inbox.retryDeviceSlot(slot)
+        return { ...result(outcome), isError: !outcome.ok }
+      },
+    )
+
+    server.registerTool(
+      'switch_active_slot',
+      {
+        description:
+          'Switch the active delivery device slot to a healthy target slot (slot_a or slot_b). Useful for failover drills.',
+        inputSchema: {
+          slot: z.enum(['slot_a', 'slot_b']),
+        },
+        annotations: changeRule,
+      },
+      async ({ slot }) => {
+        const outcome = await inbox.switchActiveSlot(slot)
+        return { ...result(outcome), isError: !outcome.ok }
       },
     )
 

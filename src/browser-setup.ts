@@ -15,6 +15,7 @@ export type BrowserSetupSession = {
   expiresAt: number
   nodeId: string
   sideChatId?: string
+  targetSlot?: 'slot_a' | 'slot_b'
   notice?: 'delivery_pending' | 'chat_registration_failed' | 'delivery_failed'
   waterfallId: string
   csrf?: string

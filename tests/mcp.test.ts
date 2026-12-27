@@ -18,6 +18,7 @@ test('MCP readers inspect delivery rules; only administrators can change them', 
   t.after(() => Promise.all([reader.close(), admin.close()]))
 
   assert.deepEqual((await reader.listTools()).tools.map((tool) => tool.name).sort(), [
+    'get_credential_diagnostics',
     'get_delivery_breaker',
     'get_delivery_status',
     'get_setup_status',
@@ -28,12 +29,16 @@ test('MCP readers inspect delivery rules; only administrators can change them', 
     'begin_muse_pairing',
     'create_browser_setup_link',
     'create_settings_link',
+    'create_standby_setup_link',
+    'get_credential_diagnostics',
     'get_delivery_breaker',
     'get_delivery_status',
     'get_setup_status',
     'list_side_chats',
     'list_sources',
+    'retry_device_slot',
     'send_test_notification',
+    'switch_active_slot',
   ])
 
   assert.deepEqual((await reader.callTool({ name: 'list_side_chats' })).structuredContent, {
@@ -122,12 +127,11 @@ test('first setup preserves an empty registry when Muse cannot verify a destinat
     })
 
   const setup = () => reader.callTool({ name: 'get_setup_status' })
-  assert.deepEqual((await setup()).structuredContent, {
-    credentialStorageReady: true,
-    deviceConfigured: true,
-    active: null,
-    ready: false,
-  })
+  const s1 = (await setup()).structuredContent as Record<string, unknown>
+  assert.deepEqual(
+    { credentialStorageReady: s1.credentialStorageReady, deviceConfigured: s1.deviceConfigured, active: s1.active, ready: s1.ready },
+    { credentialStorageReady: true, deviceConfigured: true, active: null, ready: false },
+  )
   const requestId = crypto.randomUUID()
   const sendTest = { name: 'send_test_notification', arguments: { requestId } }
   const missingDestination = await admin.callTool(sendTest)
@@ -152,12 +156,11 @@ test('MCP setup checks disclose no device secrets and never send an implicit tes
   const url = new URL('/mcp', worker.url)
   const admin = await connect(url, 'MCP_ADMIN_TOKEN-test')
   t.after(() => admin.close())
-  assert.deepEqual((await admin.callTool({ name: 'get_setup_status' })).structuredContent, {
-    credentialStorageReady: true,
-    deviceConfigured: false,
-    active: null,
-    ready: false,
-  })
+  const s2 = (await admin.callTool({ name: 'get_setup_status' })).structuredContent as Record<string, unknown>
+  assert.deepEqual(
+    { credentialStorageReady: s2.credentialStorageReady, deviceConfigured: s2.deviceConfigured, active: s2.active, ready: s2.ready },
+    { credentialStorageReady: true, deviceConfigured: false, active: null, ready: false },
+  )
   const missingDevice = await admin.callTool({
     name: 'send_test_notification',
     arguments: { requestId: crypto.randomUUID() },
@@ -217,13 +220,11 @@ test('credential storage must be available before accepting deliveries or refres
     t.after(() => worker.close())
     const admin = await connect(new URL('/mcp', worker.url), 'MCP_ADMIN_TOKEN-test')
     t.after(() => admin.close())
-    const status = (await admin.callTool({ name: 'get_setup_status' })).structuredContent
-    assert.deepEqual(status, {
-      deviceConfigured: true,
-      active: 'Notifications',
-      credentialStorageReady: false,
-      ready: false,
-    })
+    const status = (await admin.callTool({ name: 'get_setup_status' })).structuredContent as Record<string, unknown>
+    assert.deepEqual(
+      { deviceConfigured: status.deviceConfigured, active: status.active, credentialStorageReady: status.credentialStorageReady, ready: status.ready },
+      { deviceConfigured: true, active: 'Notifications', credentialStorageReady: false, ready: false },
+    )
     const test = await admin.callTool({
       name: 'send_test_notification',
       arguments: { requestId: crypto.randomUUID() },

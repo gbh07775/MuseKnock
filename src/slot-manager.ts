@@ -3,6 +3,27 @@ import type { MuseDevice } from './muse-device.ts'
 
 export type SlotName = 'slot_a' | 'slot_b'
 export type SlotState = 'empty' | 'healthy' | 'suspect' | 'rejected'
+export type RedundancyLevel = 'full' | 'degraded' | 'none'
+
+export type SlotMeta = {
+  state: SlotState
+  storageKey: `device:${string}` | null
+  pendingKey: `pending:${string}` | null
+  nodeId: string | null
+  lastRefreshedAt: number | null
+  lastFailureReason: string | null
+  lastFailureAt: number | null
+  suspectSince: number | null
+}
+
+export type SlotSummary = {
+  state: SlotState
+  lastRefreshedAt: number | null
+  lastFailureReason: string | null
+  lastFailureAt: number | null
+}
+
+export type SystemNotificationType = 'slot_failover' | 'slot_degraded' | 'all_slots_rejected'
 
 export type CredentialEventOp =
   | 'refresh'
@@ -37,6 +58,9 @@ export type CredentialEvent = {
   detail: string | null
 }
 
+export const INTERNAL_SYSTEM_SOURCE_KIND = 'museknock-system'
+export const INTERNAL_SYSTEM_SOURCE_REF = 'worker:slot-manager'
+
 const PINNED_OUTCOMES = [
   'http_401',
   'http_403',
@@ -52,23 +76,61 @@ const DEFAULT_RETRY_DELAYS_MS = [100, 300, 1000, 2000]
 
 export const ACCOUNT_SCOPE_MIGRATED_KEY = 'account-scope-migrated'
 export const ACCOUNT_SCOPE_VERSION = 'v1'
+export const DEFAULT_ROLE_ROTATION_HOURS = 12
+export const DEFAULT_SLOT_PHASE_OFFSET_HOURS = 12
+
+const ACTIVE_SLOT_KEY = 'active-slot'
+const LAST_ROLE_ROTATION_KEY = 'last-role-rotation-at'
 
 export function accountScope(vmId?: string): string {
   return JSON.stringify(['account', vmId || null])
 }
 
-async function sha256Hex(value: string): Promise<string> {
+export function otherSlot(slot: SlotName): SlotName {
+  return slot === 'slot_a' ? 'slot_b' : 'slot_a'
+}
+
+export function emptySlotMeta(): SlotMeta {
+  return {
+    state: 'empty',
+    storageKey: null,
+    pendingKey: null,
+    nodeId: null,
+    lastRefreshedAt: null,
+    lastFailureReason: null,
+    lastFailureAt: null,
+    suspectSince: null,
+  }
+}
+
+export async function sha256Hex(value: string): Promise<string> {
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))
   return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+export async function slotNodeId(ctxId: string, slot: SlotName): Promise<string> {
+  if (slot === 'slot_a') return 'homelink-' + ctxId.slice(0, 6)
+  return 'homelink-' + (await sha256Hex(ctxId + ':slot_b')).slice(0, 6)
 }
 
 function sleep(ms: number): Promise<void> {
   return ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve()
 }
 
+export function parseHours(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback
+  const n = Number(raw)
+  return Number.isFinite(n) && n > 0 ? n : fallback
+}
+
 type SqlVal = ArrayBuffer | string | number | null
 type SqlCursor<T> = { toArray(): T[]; one(): T }
-type SlotSqlStorage = { exec<T extends Record<string, SqlVal> = Record<string, SqlVal>>(query: string, ...bindings: unknown[]): SqlCursor<T> }
+type SlotSqlStorage = {
+  exec<T extends Record<string, SqlVal> = Record<string, SqlVal>>(
+    query: string,
+    ...bindings: unknown[]
+  ): SqlCursor<T>
+}
 type SlotSyncKvStorage = {
   get<T = unknown>(key: string): T | undefined
   put(key: string, value: unknown): void
@@ -108,6 +170,123 @@ export class SlotManager {
     `)
   }
 
+  getActiveSlot(): SlotName {
+    const val = this.kv.get<string>(ACTIVE_SLOT_KEY)
+    return val === 'slot_b' ? 'slot_b' : 'slot_a'
+  }
+
+  setActiveSlot(slot: SlotName): void {
+    this.kv.put(ACTIVE_SLOT_KEY, slot)
+  }
+
+  getLastRoleRotationAt(): number {
+    return this.kv.get<number>(LAST_ROLE_ROTATION_KEY) ?? 0
+  }
+
+  setLastRoleRotationAt(ts: number): void {
+    this.kv.put(LAST_ROLE_ROTATION_KEY, ts)
+  }
+
+  getSlotMeta(slot: SlotName): SlotMeta {
+    const saved = this.kv.get<SlotMeta>(`slot-meta:${slot}`)
+    return saved ? { ...emptySlotMeta(), ...saved } : emptySlotMeta()
+  }
+
+  setSlotMeta(slot: SlotName, meta: SlotMeta): void {
+    this.kv.put(`slot-meta:${slot}`, meta)
+  }
+
+  clearAllSlotMeta(): void {
+    this.kv.delete('slot-meta:slot_a')
+    this.kv.delete('slot-meta:slot_b')
+    this.kv.delete(ACTIVE_SLOT_KEY)
+    this.kv.delete(LAST_ROLE_ROTATION_KEY)
+  }
+
+  /**
+   * Audit 2-3: redundancy counts strictly `healthy` slots (suspect is NOT counted as healthy).
+   */
+  redundancy(): RedundancyLevel {
+    const a = this.getSlotMeta('slot_a').state === 'healthy' ? 1 : 0
+    const b = this.getSlotMeta('slot_b').state === 'healthy' ? 1 : 0
+    const total = a + b
+    return total === 2 ? 'full' : total === 1 ? 'degraded' : 'none'
+  }
+
+  hasViableSlot(): boolean {
+    const a = this.getSlotMeta('slot_a').state
+    const b = this.getSlotMeta('slot_b').state
+    return a === 'healthy' || a === 'suspect' || b === 'healthy' || b === 'suspect'
+  }
+
+  allSlotsRejected(): boolean {
+    const states = [this.getSlotMeta('slot_a').state, this.getSlotMeta('slot_b').state].filter(
+      (s) => s !== 'empty',
+    )
+    return states.length > 0 && states.every((s) => s === 'rejected')
+  }
+
+  slotSummary(slot: SlotName): SlotSummary {
+    const m = this.getSlotMeta(slot)
+    return {
+      state: m.state,
+      lastRefreshedAt: m.lastRefreshedAt,
+      lastFailureReason: m.lastFailureReason,
+      lastFailureAt: m.lastFailureAt,
+    }
+  }
+
+  statusOverview(roleRotationHours: number) {
+    const active = this.getActiveSlot()
+    const activeMeta = this.getSlotMeta(active)
+    const lastRot = this.getLastRoleRotationAt()
+    const nextRoleRotationAt =
+      lastRot > 0 && this.redundancy() === 'full'
+        ? lastRot + roleRotationHours * 3600_000
+        : null
+    return {
+      activeSlot: activeMeta.state === 'empty' ? null : active,
+      redundancy: this.redundancy(),
+      allSlotsRejected: this.allSlotsRejected(),
+      nextRoleRotationAt,
+      slots: {
+        slot_a: this.slotSummary('slot_a'),
+        slot_b: this.slotSummary('slot_b'),
+      },
+    }
+  }
+
+  buildSystemNotification(
+    type: SystemNotificationType,
+    failedSlot: SlotName | 'both',
+    activeSlot: SlotName | null,
+    eventId: number,
+    title: string,
+    summary: string,
+  ) {
+    const key = `${INTERNAL_SYSTEM_SOURCE_KIND}:${INTERNAL_SYSTEM_SOURCE_REF}:${type}:${failedSlot}-evt-${eventId}`
+    const payload = {
+      v: 1,
+      source_kind: INTERNAL_SYSTEM_SOURCE_KIND,
+      source_ref: INTERNAL_SYSTEM_SOURCE_REF,
+      type,
+      title: title.slice(0, 80),
+      summary: summary.slice(0, 400),
+      ref: {
+        failed_slot: failedSlot,
+        active_slot: activeSlot,
+        event_id: eventId,
+      },
+      ts: new Date().toISOString(),
+    }
+    return {
+      source: INTERNAL_SYSTEM_SOURCE_KIND,
+      key,
+      type,
+      text: JSON.stringify(payload),
+    }
+  }
+
   recordEvent(
     slot: SlotName | 'both',
     op: CredentialEventOp,
@@ -136,12 +315,10 @@ export class SlotManager {
   pruneEvents(now: number = Date.now()): void {
     const pinnedList = PINNED_OUTCOMES.map((o) => `'${o}'`).join(', ')
     const cutoff = now - NORMAL_RETENTION_MS
-    // Prune non-pinned records older than 7 days.
     this.sql.exec(
       `DELETE FROM credential_events WHERE outcome NOT IN (${pinnedList}) AND ts <= ?`,
       cutoff,
     )
-    // Cap non-pinned records at newest NORMAL_MAX_ROWS.
     this.sql.exec(
       `DELETE FROM credential_events
        WHERE outcome NOT IN (${pinnedList})
@@ -152,7 +329,6 @@ export class SlotManager {
          )`,
       NORMAL_MAX_ROWS,
     )
-    // Cap pinned records at newest PINNED_MAX_ROWS (long-term retention).
     this.sql.exec(
       `DELETE FROM credential_events
        WHERE outcome IN (${pinnedList})
@@ -176,12 +352,6 @@ export class SlotManager {
       .toArray()
   }
 
-  /**
-   * Forward-only one-time migration of the 4 destination-keyed SQLite tables
-   * (events, delivery_retries, lease_snapshots, side_chats) from legacy
-   * pairing-fingerprint destination to stable accountScope, plus cleanup of
-   * legacy per-pairing KV keys.
-   */
   migrateAccountScope(
     oldPairing: string | null,
     vmId: string | undefined,
@@ -201,14 +371,12 @@ export class SlotManager {
     }
 
     this.storage.transactionSync(() => {
-      // Update destination across the 4 destination-scoped SQLite tables.
-      // Use INSERT OR REPLACE / DELETE for tables with PK containing destination
-      // to avoid any unique constraint collision if scope already has rows.
-      const tablesExist = this.sql
-        .exec<{ name: string }>(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'side_chats'",
-        )
-        .toArray().length > 0
+      const tablesExist =
+        this.sql
+          .exec<{ name: string }>(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'side_chats'",
+          )
+          .toArray().length > 0
       if (tablesExist) {
         const hasScopeSideChats =
           this.sql
@@ -233,7 +401,6 @@ export class SlotManager {
         )
         this.sql.exec('DELETE FROM lease_snapshots WHERE destination = ?', oldDestination)
       }
-      // Clean up legacy per-pairing KV keys (Audit 6-6).
       this.kv.delete(`rejected:${oldPairing}`)
       this.kv.delete(`lease-retry:${oldPairing}`)
       this.kv.put(ACCOUNT_SCOPE_MIGRATED_KEY, ACCOUNT_SCOPE_VERSION)
@@ -241,17 +408,14 @@ export class SlotManager {
     return { migrated: true, scope }
   }
 
-  /**
-   * Wipe all accountScope-bound state on /v1/setup/reset so re-pairing to a
-   * different Muse account cannot cross-deliver to stale side chats or queues.
-   */
   wipeAccountScope(scope: string): void {
     this.storage.transactionSync(() => {
-      const tablesExist = this.sql
-        .exec<{ name: string }>(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'side_chats'",
-        )
-        .toArray().length > 0
+      const tablesExist =
+        this.sql
+          .exec<{ name: string }>(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'side_chats'",
+          )
+          .toArray().length > 0
       if (!tablesExist) return
       this.sql.exec('DELETE FROM side_chats WHERE destination = ?', scope)
       this.sql.exec('DELETE FROM delivery_retries WHERE destination = ?', scope)
@@ -263,13 +427,6 @@ export class SlotManager {
     })
   }
 
-  /**
-   * Two-stage verified persistence (SPEC v2 §4.1):
-   *   Stage 1: write pendingKey -> readback & verify SHA-256 of refreshToken
-   *   Stage 2: write deviceKey  -> readback & verify SHA-256 of refreshToken
-   *   Stage 3: delete pendingKey
-   * Retries up to retryDelaysMs.length attempts with exponential backoff.
-   */
   async persistRotationVerified(
     deviceKey: `device:${string}`,
     pendingKey: `pending:${string}`,
@@ -280,11 +437,8 @@ export class SlotManager {
     const expectedHash = await sha256Hex(device.refreshToken)
     const maxAttempts = Math.max(1, this.retryDelaysMs.length)
 
-    // Stage 1: write & verify pending staging key.
     await this.writeAndVerify(pendingKey, device, expectedHash, slot, maxAttempts)
-    // Stage 2: write & verify primary device key.
     await this.writeAndVerify(deviceKey, device, expectedHash, slot, maxAttempts)
-    // Stage 3: clean up staging key (best-effort; reconcile cleans orphans on boot).
     try {
       await this.credentials.delete(pendingKey)
     } catch {
@@ -326,10 +480,6 @@ export class SlotManager {
     )
   }
 
-  /**
-   * Startup reconcile (SPEC v2 §4.2): if pendingKey exists from an interrupted
-   * rotation, promote it to deviceKey with readback verification and clear pendingKey.
-   */
   async reconcilePending(
     deviceKey: `device:${string}`,
     pendingKey: `pending:${string}`,
@@ -341,11 +491,10 @@ export class SlotManager {
 
     const pendingHash = await sha256Hex(pending.refreshToken)
     if (current && (await sha256Hex(current.refreshToken)) === pendingHash) {
-      // Already committed before crash; remove orphan staging key.
       try {
         await this.credentials.delete(pendingKey)
       } catch {
-        // Ignore best-effort cleanup error.
+        // Ignore.
       }
       return current
     }
@@ -369,7 +518,6 @@ export class SlotManager {
       return pending
     }
 
-    // Current is strictly newer than stale pending; delete stale pending.
     try {
       await this.credentials.delete(pendingKey)
     } catch {

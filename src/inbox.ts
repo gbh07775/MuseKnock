@@ -9,13 +9,27 @@ import { pollDiscord, type DiscordCheckpoint } from './discord.ts'
 import { sendSideChat, sideChatExists, type Vm } from './link/chat.ts'
 import { getMuseVms, MuseCredentialRejected, refreshMuseDevice } from './muse-account.ts'
 import { bootstrapDevice, museDeviceSchema, pairingFingerprint, sideChatId, type MuseDevice, type MuseDeviceBindings } from './muse-device.ts'
-import { accountScope, SlotManager } from './slot-manager.ts'
+import {
+  accountScope,
+  DEFAULT_ROLE_ROTATION_HOURS,
+  DEFAULT_SLOT_PHASE_OFFSET_HOURS,
+  otherSlot,
+  parseHours,
+  slotNodeId,
+  SlotManager,
+  type CredentialEventOp,
+  type CredentialEventOutcome,
+  type SlotName,
+  type SystemNotificationType,
+} from './slot-manager.ts'
 import { DeliveryQueue, type HookEvent } from './store.ts'
 import type { BatchResult, Claim, Outcome } from './delivery.ts'
 
 export type MuseBindings = MuseDeviceBindings & {
   CIRCUIT_BREAKER?: string
   CREDENTIAL_ENCRYPTION_KEY?: string
+  ROLE_ROTATION_HOURS?: string
+  SLOT_PHASE_OFFSET_HOURS?: string
   DISCORD_CHANNEL_ID?: string
   DISCORD_BOT_TOKEN?: string
   BLUESKY_DID?: string
@@ -59,6 +73,13 @@ export class Inbox extends DurableObject<MuseBindings> {
     ctx.blockConcurrencyWhile(async () => {
       try {
         let saved = await this.credentials.initialize(this.pairing)
+        // Reconcile both slot_a and slot_b pending rotations if slot metadata exists.
+        for (const s of ['slot_a', 'slot_b'] as const) {
+          const meta = this.slotManager.getSlotMeta(s)
+          if (meta.storageKey && meta.pendingKey) {
+            await this.slotManager.reconcilePending(meta.storageKey, meta.pendingKey, s)
+          }
+        }
         if (this.pairing) {
           const reconciled = await this.slotManager.reconcilePending(
             `device:${this.pairing}`,
@@ -72,6 +93,16 @@ export class Inbox extends DurableObject<MuseBindings> {
               await this.credentials.put(`device:${this.pairing}`, this.device)
               ctx.storage.kv.delete(this.leaseRetryKey)
               ctx.storage.kv.delete(`rejected:${this.pairing}`)
+              const existingA = this.slotManager.getSlotMeta('slot_a')
+              if (existingA.state !== 'empty') {
+                this.slotManager.setSlotMeta('slot_a', {
+                  ...existingA,
+                  state: 'healthy',
+                  lastFailureReason: null,
+                  lastFailureAt: null,
+                  suspectSince: null,
+                })
+              }
             } else {
               this.device = saved
             }
@@ -82,6 +113,36 @@ export class Inbox extends DurableObject<MuseBindings> {
           }
           // Select only after the encrypted record is durable, including after an interrupted import.
           if (activePairing !== this.pairing) ctx.storage.kv.put('active-pairing', this.pairing)
+          // Ensure slot_a metadata mirrors the active legacy/bootstrapped pairing.
+          const metaA = this.slotManager.getSlotMeta('slot_a')
+          const expectedKey = `device:${this.pairing}` as const
+          if (this.device && (metaA.state === 'empty' || (bootstrap && metaA.storageKey !== expectedKey))) {
+            const isRej = Boolean(ctx.storage.kv.get(`rejected:${this.pairing}`))
+            this.slotManager.setSlotMeta('slot_a', {
+              state: isRej ? 'rejected' : 'healthy',
+              storageKey: expectedKey,
+              pendingKey: `pending:${this.pairing}`,
+              nodeId: this.device.nodeId,
+              lastRefreshedAt: this.device.access?.savedAt ?? null,
+              lastFailureReason: isRej ? 'http_401' : null,
+              lastFailureAt: null,
+              suspectSince: null,
+            })
+            if (bootstrap) this.slotManager.setActiveSlot('slot_a')
+          }
+        }
+        // If activeSlot is slot_b and slot_b has a saved device (and not overridden by bootstrap), load it.
+        const activeSlot = this.slotManager.getActiveSlot()
+        const activeMeta = this.slotManager.getSlotMeta(activeSlot)
+        if (!bootstrap && bootstrap !== null && activeMeta.storageKey) {
+          const activeDev = await this.credentials.get(activeMeta.storageKey)
+          if (activeDev) {
+            this.device = activeDev
+            if (!this.pairing) this.pairing = activeSlot
+          }
+        }
+        if (this.slotManager.getLastRoleRotationAt() === 0 && this.slotManager.redundancy() === 'full') {
+          this.slotManager.setLastRoleRotationAt(Date.now())
         }
         this.credentialStorageReady = true
       } catch (error) {
@@ -100,10 +161,26 @@ export class Inbox extends DurableObject<MuseBindings> {
     })
   }
 
+  private roleRotationHours(): number {
+    return parseHours(this.env.ROLE_ROTATION_HOURS, DEFAULT_ROLE_ROTATION_HOURS)
+  }
+
+  private slotPhaseOffsetHours(): number {
+    return parseHours(this.env.SLOT_PHASE_OFFSET_HOURS, DEFAULT_SLOT_PHASE_OFFSET_HOURS)
+  }
+
   private deliveryQueue() {
+    const bootstrap = bootstrapDevice(this.env)
+    const hasPairing =
+      bootstrap !== null &&
+      Boolean(
+        this.pairing ||
+          this.slotManager.getSlotMeta('slot_a').state !== 'empty' ||
+          this.slotManager.getSlotMeta('slot_b').state !== 'empty',
+      )
     return new DeliveryQueue(
       this.ctx.storage,
-      this.pairing ? accountScope(this.env.MUSE_VM_ID) : null,
+      hasPairing ? accountScope(this.env.MUSE_VM_ID) : null,
       createCircuitBreaker(this.ctx.storage, this.env.CIRCUIT_BREAKER),
     )
   }
@@ -151,6 +228,39 @@ export class Inbox extends DurableObject<MuseBindings> {
       sideChatId: sessionId,
     })
     return { state: 'issued', token, expiresAt, nodeId: pairing.nodeId } as const
+  }
+
+  async createStandbySetupLink(slot?: SlotName, sessionId?: string) {
+    if (!museDeviceSchema.shape.sdkToken.safeParse(this.env.MUSE_SDK_TOKEN).success)
+      return { state: 'missing_sdk_token' } as const
+    if (sessionId !== undefined && !sideChatId.test(sessionId))
+      return { state: 'invalid_side_chat' } as const
+    if (!this.credentialStorageReady) return { state: 'unavailable' } as const
+
+    const active = this.slotManager.getActiveSlot()
+    let targetSlot: SlotName
+    if (slot) {
+      targetSlot = slot
+    } else {
+      const other = otherSlot(active)
+      const otherState = this.slotManager.getSlotMeta(other).state
+      const activeState = this.slotManager.getSlotMeta(active).state
+      if (otherState === 'empty' || otherState === 'rejected') targetSlot = other
+      else if (activeState === 'empty' || activeState === 'rejected') targetSlot = active
+      else targetSlot = other
+    }
+
+    const nodeId = await slotNodeId(this.ctx.id.toString(), targetSlot)
+    const token = this.browserToken()
+    const expiresAt = Date.now() + 10 * 60_000
+    this.ctx.storage.kv.put('browser-setup-ticket', {
+      hash: await this.browserHash(token),
+      expiresAt,
+      nodeId,
+      sideChatId: sessionId,
+      targetSlot,
+    })
+    return { state: 'issued', token, expiresAt, nodeId, slot: targetSlot } as const
   }
 
   async createSettingsLink() {
@@ -201,6 +311,12 @@ export class Inbox extends DurableObject<MuseBindings> {
       this.ctx.storage.kv.delete('active-pairing')
       this.queue.abandonPending()
       this.slotManager.wipeAccountScope(accountScope(this.env.MUSE_VM_ID))
+      for (const s of ['slot_a', 'slot_b'] as const) {
+        const meta = this.slotManager.getSlotMeta(s)
+        if (meta.storageKey) await this.credentials.delete(meta.storageKey)
+        if (meta.pendingKey) await this.credentials.delete(meta.pendingKey)
+      }
+      this.slotManager.clearAllSlotMeta()
       this.device = null
       this.pairing = null
       this.leaseLookup = undefined
@@ -231,12 +347,22 @@ export class Inbox extends DurableObject<MuseBindings> {
   async beginBrowserSetup(token: string, sessionToken: string, contact: string, region: string) {
     if (!/^[0-9a-f]{64}$/.test(token) || !/^[0-9a-f]{64}$/.test(sessionToken)) return null
     const hash = await this.browserHash(token)
-    const ticket = this.ctx.storage.kv.get<{ hash: string; expiresAt: number; nodeId: string; sideChatId?: string }>('browser-setup-ticket')
+    const ticket = this.ctx.storage.kv.get<{
+      hash: string
+      expiresAt: number
+      nodeId: string
+      sideChatId?: string
+      targetSlot?: SlotName
+    }>('browser-setup-ticket')
     if (!ticket || ticket.hash !== hash || ticket.expiresAt < Date.now()) return null
     this.ctx.storage.kv.delete('browser-setup-ticket')
     const session: BrowserSetupSession = {
-      expiresAt: ticket.expiresAt, nodeId: ticket.nodeId, sideChatId: ticket.sideChatId,
-      waterfallId: crypto.randomUUID(), stage: 'contact',
+      expiresAt: ticket.expiresAt,
+      nodeId: ticket.nodeId,
+      sideChatId: ticket.sideChatId,
+      targetSlot: ticket.targetSlot,
+      waterfallId: crypto.randomUUID(),
+      stage: 'contact',
     }
     try {
       await beginWebLogin(session, contact, region)
@@ -282,7 +408,9 @@ export class Inbox extends DurableObject<MuseBindings> {
           throw new Error('SDK token unavailable')
         const outcome = await advanceWebLogin(session, action, value, this.env.MUSE_SDK_TOKEN!)
         if (outcome.device) {
-          const imported = await this.importPairing(outcome.device)
+          const imported = session.targetSlot
+            ? await this.importSlotPairing(session.targetSlot, outcome.device)
+            : await this.importPairing(outcome.device)
           if (imported !== 'ready') throw new Error('Gadget credential import failed')
           session.stage = 'done'
           session.csrf = undefined
@@ -376,15 +504,82 @@ export class Inbox extends DurableObject<MuseBindings> {
       this.ctx.storage.kv.delete(`rejected:${fingerprint}`)
       this.device = verified
       this.pairing = fingerprint
+      this.slotManager.setSlotMeta('slot_a', {
+        state: 'healthy',
+        storageKey: `device:${fingerprint}`,
+        pendingKey: `pending:${fingerprint}`,
+        nodeId: verified.nodeId,
+        lastRefreshedAt: verified.access?.savedAt ?? Date.now(),
+        lastFailureReason: null,
+        lastFailureAt: null,
+        suspectSince: null,
+      })
+      this.slotManager.setActiveSlot('slot_a')
       this.leaseLookup = undefined
       this.queue = this.deliveryQueue()
       return 'ready' as const
     })
   }
 
+  async importSlotPairing(slot: SlotName, device: MuseDevice) {
+    return this.updateCredentials(async () => {
+      if (!this.credentialStorageReady) return 'unavailable' as const
+      let verified: MuseDevice
+      try {
+        verified = await refreshMuseDevice(device)
+      } catch (error) {
+        return error instanceof MuseCredentialRejected ? ('rejected' as const) : ('upstream_unavailable' as const)
+      }
+      const storageKey = `device:${slot}` as const
+      const pendingKey = `pending:${slot}` as const
+      try {
+        await this.slotManager.persistRotationVerified(storageKey, pendingKey, verified, slot, 'pair')
+      } catch {
+        return 'unavailable' as const
+      }
+      const now = Date.now()
+      this.slotManager.setSlotMeta(slot, {
+        state: 'healthy',
+        storageKey,
+        pendingKey,
+        nodeId: verified.nodeId,
+        lastRefreshedAt: verified.access?.savedAt ?? now,
+        lastFailureReason: null,
+        lastFailureAt: null,
+        suspectSince: null,
+      })
+      // If no active healthy slot existed (e.g. recovering from all_slots_rejected), activate this slot!
+      const currentActive = this.slotManager.getActiveSlot()
+      const currentActiveState = this.slotManager.getSlotMeta(currentActive).state
+      if (currentActiveState !== 'healthy') {
+        this.slotManager.setActiveSlot(slot)
+        this.device = verified
+        if (!this.pairing) this.pairing = slot
+        this.ctx.storage.kv.delete(`rejected:${this.pairing}`)
+        this.ctx.storage.kv.delete(this.leaseRetryKey)
+      }
+      if (this.slotManager.redundancy() === 'full' && this.slotManager.getLastRoleRotationAt() === 0) {
+        this.slotManager.setLastRoleRotationAt(now)
+      }
+      this.leaseLookup = undefined
+      this.queue = this.deliveryQueue()
+      const next = this.nextDeliveryAt()
+      if (next !== null) await this.ctx.storage.setAlarm(next)
+      return 'ready' as const
+    })
+  }
+
   async enqueue(event: HookEvent) {
     if (!this.credentialStorageReady) return { credentialStorageUnavailable: true } as const
-    if (!this.device || this.ctx.storage.kv.get(`rejected:${this.pairing}`)) return { missingDevice: true } as const
+    if (bootstrapDevice(this.env) === null) return { missingDevice: true } as const
+    const hasConfiguredSlot =
+      this.slotManager.getSlotMeta('slot_a').state !== 'empty' ||
+      this.slotManager.getSlotMeta('slot_b').state !== 'empty'
+    if (hasConfiguredSlot) {
+      if (!this.slotManager.hasViableSlot()) return { missingDevice: true } as const
+    } else if (!this.device || this.ctx.storage.kv.get(`rejected:${this.pairing}`)) {
+      return { missingDevice: true } as const
+    }
     const receipt = this.queue.enqueue(event)
     if ('state' in receipt && receipt.state === 'queued') {
       const alarm = await this.ctx.storage.getAlarm()
@@ -413,12 +608,285 @@ export class Inbox extends DurableObject<MuseBindings> {
   }
 
   async pollSources() {
+    await this.maintainSlots()
     if (!this.getSetupStatus().ready) return
     // Scheduled invocations can overlap while the first one is waiting on the Bluesky API.
     this.activePoll ??= this.pollConfiguredSources().finally(() => {
       this.activePoll = undefined
     })
     await this.activePoll
+  }
+
+  private async loadSlotDevice(slot: SlotName): Promise<MuseDevice | null> {
+    const meta = this.slotManager.getSlotMeta(slot)
+    if (!meta.storageKey) return null
+    const saved = await this.credentials.get(meta.storageKey)
+    if (saved) return saved
+    if (slot === this.slotManager.getActiveSlot() && this.device) return this.device
+    return null
+  }
+
+  private classifyRefreshError(error: unknown): CredentialEventOutcome {
+    if (error instanceof MuseCredentialRejected) return 'http_401'
+    if (error instanceof Error) {
+      const msg = error.message.toLowerCase()
+      if (error.name === 'TimeoutError' || error.name === 'AbortError' || msg.includes('timeout')) {
+        return 'timeout'
+      }
+      if (msg.includes('http 5')) return 'http_5xx'
+      if (msg.includes('invalid muse device refresh')) return 'invalid_payload'
+    }
+    return 'network_error'
+  }
+
+  private async refreshSlotDevice(
+    slot: SlotName,
+    op: CredentialEventOp,
+    forceConfirmRejected = false,
+  ): Promise<MuseDevice> {
+    const meta = this.slotManager.getSlotMeta(slot)
+    if (!meta.storageKey || !meta.pendingKey) {
+      throw new CredentialStoreError(`Slot ${slot} is not configured`)
+    }
+    const current = await this.loadSlotDevice(slot)
+    if (!current) {
+      throw new CredentialStoreError(`Slot ${slot} credentials missing`)
+    }
+    const now = Date.now()
+    try {
+      const verified = await refreshMuseDevice(current)
+      await this.slotManager.persistRotationVerified(meta.storageKey, meta.pendingKey, verified, slot, op)
+      this.slotManager.setSlotMeta(slot, {
+        ...meta,
+        state: 'healthy',
+        lastRefreshedAt: verified.access?.savedAt ?? now,
+        lastFailureReason: null,
+        lastFailureAt: null,
+        suspectSince: null,
+      })
+      if (slot === this.slotManager.getActiveSlot()) {
+        this.device = verified
+        if (this.pairing) this.ctx.storage.kv.delete(`rejected:${this.pairing}`)
+      }
+      return verified
+    } catch (error) {
+      if (error instanceof CredentialStoreError) throw error
+      const outcome = this.classifyRefreshError(error)
+      if (error instanceof MuseCredentialRejected) {
+        // R6 2-stage state machine: 1st 401 -> suspect, 2nd consecutive 401 -> rejected.
+        // In legacy single-slot bootstrap mode without slot_b, preserve suspect -> rejected behavior.
+        const shouldReject = forceConfirmRejected || meta.state === 'suspect' || meta.state === 'rejected'
+        const nextState = shouldReject ? 'rejected' : 'suspect'
+        this.slotManager.setSlotMeta(slot, {
+          ...meta,
+          state: nextState,
+          lastFailureReason: outcome,
+          lastFailureAt: now,
+          suspectSince: nextState === 'suspect' ? (meta.suspectSince ?? now) : null,
+        })
+        this.slotManager.recordEvent(
+          slot,
+          op,
+          outcome,
+          401,
+          shouldReject ? 'confirmed_rejected' : 'first_401_suspect',
+          now,
+        )
+        if (shouldReject && slot === this.slotManager.getActiveSlot() && this.pairing) {
+          this.ctx.storage.kv.put(`rejected:${this.pairing}`, true)
+        }
+      } else {
+        // Q1=(a): timeout / network error -> do NOT re-send old token; immediately mark suspect.
+        const nextState = meta.state === 'rejected' ? 'rejected' : 'suspect'
+        this.slotManager.setSlotMeta(slot, {
+          ...meta,
+          state: nextState,
+          lastFailureReason: outcome,
+          lastFailureAt: now,
+          suspectSince: nextState === 'suspect' ? (meta.suspectSince ?? now) : null,
+        })
+        this.slotManager.recordEvent(slot, op, outcome, null, 'q1a_no_resend_suspect', now)
+      }
+      throw error
+    }
+  }
+
+  private async enqueueSystemNotification(
+    type: SystemNotificationType,
+    failedSlot: SlotName | 'both',
+    activeSlot: SlotName | null,
+    eventId: number,
+    title: string,
+    summary: string,
+    directQueue = false,
+  ) {
+    const event = this.slotManager.buildSystemNotification(
+      type,
+      failedSlot,
+      activeSlot,
+      eventId,
+      title,
+      summary,
+    )
+    if (directQueue) {
+      this.queue.enqueue(event)
+      return
+    }
+    await this.enqueue(event)
+  }
+
+  async maintainSlots(now: number = Date.now()) {
+    if (!this.credentialStorageReady) return
+    return this.updateCredentials(async () => {
+      const active = this.slotManager.getActiveSlot()
+      const standby = otherSlot(active)
+      const standbyMeta = this.slotManager.getSlotMeta(standby)
+      if (standbyMeta.state === 'empty' || standbyMeta.state === 'rejected') return
+
+      // 1. Bounded auto-recovery for a suspect standby slot (>= 60s after suspectSince).
+      if (standbyMeta.state === 'suspect') {
+        if (now - (standbyMeta.suspectSince ?? 0) < 60_000) return
+        try {
+          await this.refreshSlotDevice(standby, 'refresh')
+        } catch {
+          if (this.slotManager.getSlotMeta(standby).state === 'rejected') {
+            const evtId = this.slotManager.recordEvent(
+              standby,
+              'refresh',
+              'slot_degraded',
+              401,
+              'standby_suspect_confirmed_rejected',
+              now,
+            )
+            await this.enqueueSystemNotification(
+              'slot_degraded',
+              standby,
+              active,
+              evtId,
+              `MuseKnock Standby 縮退 (${standby})`,
+              `${standby} の再検証が連続 401 で rejected 確定しました（redundancy=degraded）。create_standby_setup_link で再補充してください。`,
+            )
+          }
+        }
+        return
+      }
+
+      // 2. Scheduled role rotation (Q2: ROLE_ROTATION_HOURS, default 12h).
+      const lastRot = this.slotManager.getLastRoleRotationAt()
+      const rotMs = this.roleRotationHours() * 3600_000
+      if (lastRot > 0 && now - lastRot >= rotMs) {
+        try {
+          const verifiedStandby = await this.refreshSlotDevice(standby, 'role_rotate')
+          this.slotManager.setActiveSlot(standby)
+          this.device = verifiedStandby
+          this.slotManager.setLastRoleRotationAt(now)
+          this.slotManager.recordEvent(standby, 'role_rotate', 'ok', null, `${active}_to_${standby}`, now)
+        } catch {
+          // Abort role switch; keep current healthy Active!
+          if (this.slotManager.getSlotMeta(standby).state === 'rejected') {
+            const evtId = this.slotManager.recordEvent(
+              standby,
+              'role_rotate',
+              'slot_degraded',
+              401,
+              'pre_switch_check_failed',
+              now,
+            )
+            await this.enqueueSystemNotification(
+              'slot_degraded',
+              standby,
+              active,
+              evtId,
+              `MuseKnock 役割交替中止・Standby 縮退 (${standby})`,
+              `${standby} の交替前健全性確認に失敗したため ${active} を維持します（redundancy=degraded）。create_standby_setup_link で ${standby} を再補充してください。`,
+            )
+          }
+        }
+        return
+      }
+
+      // 3. Standby keepalive refresh (Q2: SLOT_PHASE_OFFSET_HOURS, default 12h).
+      const offsetMs = this.slotPhaseOffsetHours() * 3600_000
+      if (now - (standbyMeta.lastRefreshedAt ?? 0) >= offsetMs) {
+        try {
+          await this.refreshSlotDevice(standby, 'refresh')
+        } catch {
+          if (this.slotManager.getSlotMeta(standby).state === 'rejected') {
+            const evtId = this.slotManager.recordEvent(
+              standby,
+              'refresh',
+              'slot_degraded',
+              401,
+              'standby_keepalive_failed',
+              now,
+            )
+            await this.enqueueSystemNotification(
+              'slot_degraded',
+              standby,
+              active,
+              evtId,
+              `MuseKnock Standby 鮮度維持失敗 (${standby})`,
+              `${standby} の定期鮮度維持に失敗し rejected 確定しました（redundancy=degraded）。create_standby_setup_link で再補充してください。`,
+            )
+          }
+        }
+      }
+    })
+  }
+
+  async retryDeviceSlot(slot: SlotName) {
+    if (!this.credentialStorageReady) {
+      return { ok: false, slot, state: 'empty' as const, reason: 'credential_storage_unavailable' }
+    }
+    return this.updateCredentials(async () => {
+      const meta = this.slotManager.getSlotMeta(slot)
+      if (meta.state === 'empty' || !meta.storageKey) {
+        return { ok: false, slot, state: 'empty' as const, reason: 'slot_empty' }
+      }
+      try {
+        const verified = await this.refreshSlotDevice(slot, 'manual_retry')
+        const active = this.slotManager.getActiveSlot()
+        if (this.slotManager.getSlotMeta(active).state !== 'healthy') {
+          this.slotManager.setActiveSlot(slot)
+          this.device = verified
+        }
+        this.ctx.storage.kv.delete(this.leaseRetryKey)
+        const next = this.nextDeliveryAt()
+        if (next !== null) await this.ctx.storage.setAlarm(next)
+        return { ok: true, slot, state: 'healthy' as const }
+      } catch (error) {
+        const updated = this.slotManager.getSlotMeta(slot)
+        return {
+          ok: false,
+          slot,
+          state: updated.state,
+          reason: this.classifyRefreshError(error),
+        }
+      }
+    })
+  }
+
+  async switchActiveSlot(slot: SlotName) {
+    if (!this.credentialStorageReady) {
+      return { ok: false, activeSlot: this.slotManager.getActiveSlot(), reason: 'credential_storage_unavailable' }
+    }
+    return this.updateCredentials(async () => {
+      const meta = this.slotManager.getSlotMeta(slot)
+      if (meta.state !== 'healthy' || !meta.storageKey) {
+        return { ok: false, activeSlot: this.slotManager.getActiveSlot(), reason: `target_slot_not_healthy:${meta.state}` }
+      }
+      const dev = await this.loadSlotDevice(slot)
+      if (!dev) {
+        return { ok: false, activeSlot: this.slotManager.getActiveSlot(), reason: 'target_credentials_missing' }
+      }
+      const prev = this.slotManager.getActiveSlot()
+      this.slotManager.setActiveSlot(slot)
+      this.device = dev
+      this.slotManager.setLastRoleRotationAt(Date.now())
+      this.leaseLookup = undefined
+      this.slotManager.recordEvent(slot, 'role_rotate', 'ok', null, `manual_switch_${prev}_to_${slot}`)
+      return { ok: true, activeSlot: slot }
+    })
   }
 
   private async pollConfiguredSources() {
@@ -532,17 +1000,92 @@ export class Inbox extends DurableObject<MuseBindings> {
   private async lookupLeases(device: MuseDevice) {
     const pairing = this.pairing
     const queue = this.queue
-    return getMuseVms(device, this.env.MUSE_VM_ID, () => this.updateCredentials(async () => {
-      if (!pairing || queue !== this.queue) throw new Error('The active pairing changed')
-      try {
-        const next = await this.refreshAndSave(pairing, device)
-        this.ctx.storage.kv.delete(`rejected:${pairing}`)
-        return next.access
-      } catch (error) {
-        if (error instanceof MuseCredentialRejected) this.ctx.storage.kv.put(`rejected:${pairing}`, true)
-        throw error
+    const active = this.slotManager.getActiveSlot()
+    const activeMeta = this.slotManager.getSlotMeta(active)
+    const activeDevice = (await this.loadSlotDevice(active)) ?? device
+
+    const runForSlot = (slot: SlotName, slotDevice: MuseDevice, op: CredentialEventOp, forceReject = false) =>
+      getMuseVms(slotDevice, this.env.MUSE_VM_ID, () =>
+        this.updateCredentials(async () => {
+          if (queue !== this.queue) throw new Error('The active pairing changed')
+          const meta = this.slotManager.getSlotMeta(slot)
+          if (meta.storageKey && meta.pendingKey) {
+            const next = await this.refreshSlotDevice(slot, op, forceReject)
+            if (!next.access) throw new Error('Missing access token after refresh')
+            return next.access
+          }
+          // Fallback for unslotted legacy path.
+          if (!pairing) throw new Error('The active pairing changed')
+          try {
+            const next = await this.refreshAndSave(pairing, slotDevice)
+            this.ctx.storage.kv.delete(`rejected:${pairing}`)
+            return next.access
+          } catch (error) {
+            if (error instanceof MuseCredentialRejected) this.ctx.storage.kv.put(`rejected:${pairing}`, true)
+            throw error
+          }
+        }),
+      )
+
+    try {
+      return await runForSlot(active, activeDevice, 'refresh')
+    } catch (primaryError) {
+      // Check if active slot is now confirmed rejected -> attempt automatic failover to standby.
+      const afterActive = this.slotManager.getSlotMeta(active)
+      if (activeMeta.state === 'empty' || afterActive.state !== 'rejected') {
+        throw primaryError
       }
-    }))
+      const standby = otherSlot(active)
+      const standbyMeta = this.slotManager.getSlotMeta(standby)
+      const standbyDevice = await this.loadSlotDevice(standby)
+
+      if (standbyDevice && (standbyMeta.state === 'healthy' || standbyMeta.state === 'suspect')) {
+        try {
+          const leases = await runForSlot(standby, standbyDevice, 'failover', true)
+          this.slotManager.setActiveSlot(standby)
+          this.device = (await this.loadSlotDevice(standby)) ?? standbyDevice
+          this.slotManager.setLastRoleRotationAt(Date.now())
+          const evtId = this.slotManager.recordEvent(
+            active,
+            'failover',
+            'failover_activated',
+            null,
+            `${active}_to_${standby}`,
+          )
+          await this.enqueueSystemNotification(
+            'slot_failover',
+            active,
+            standby,
+            evtId,
+            `MuseKnock 自動フェイルオーバー (${active} -> ${standby})`,
+            `${active} が連続 401 で rejected 確定したため ${standby} へ自動切替しました（redundancy=degraded）。create_standby_setup_link で ${active} を再補充してください。`,
+          )
+          return leases
+        } catch {
+          // Standby also failed during failover -> fall through to all_slots_rejected check.
+        }
+      }
+
+      if (this.slotManager.allSlotsRejected()) {
+        const evtId = this.slotManager.recordEvent(
+          'both',
+          'failover',
+          'all_slots_rejected',
+          401,
+          'both_slots_rejected',
+        )
+        await this.enqueueSystemNotification(
+          'all_slots_rejected',
+          'both',
+          null,
+          evtId,
+          'MuseKnock 両スロット停止 (all_slots_rejected)',
+          'slot_a / slot_b ともに rejected 確定し配送を停止しました（ready=false）。/v1/setup/reset は不要です。create_standby_setup_link でブラウザ認証を行ってください。',
+          true,
+        )
+      }
+      throw primaryError
+    }
   }
 
   private async deliver(device: MuseDevice, vm: Vm, event: Claim) {
@@ -568,15 +1111,28 @@ export class Inbox extends DurableObject<MuseBindings> {
   }
 
   getSetupStatus() {
-    const deviceConfigured = this.device !== null
+    const bootstrap = bootstrapDevice(this.env)
+    const overview = this.slotManager.statusOverview(this.roleRotationHours())
+    const hasConfiguredSlot =
+      bootstrap !== null &&
+      (overview.slots.slot_a.state !== 'empty' || overview.slots.slot_b.state !== 'empty')
+    const deviceConfigured = bootstrap !== null && (this.device !== null || hasConfiguredSlot)
     const active = this.queue.getActiveSideChat()?.name ?? null
+    const slotViable = hasConfiguredSlot
+      ? this.slotManager.hasViableSlot()
+      : !this.ctx.storage.kv.get(`rejected:${this.pairing}`)
     return {
       deviceConfigured,
       credentialStorageReady: this.credentialStorageReady,
       active,
       ...(this.queue.invalidBreaker ? { reason: 'invalid_circuit_breaker' as const } : {}),
-      ready: !this.queue.invalidBreaker && deviceConfigured && this.credentialStorageReady && active !== null
-        && !this.ctx.storage.kv.get(`rejected:${this.pairing}`),
+      ready:
+        !this.queue.invalidBreaker &&
+        deviceConfigured &&
+        this.credentialStorageReady &&
+        active !== null &&
+        slotViable,
+      ...overview,
     }
   }
 

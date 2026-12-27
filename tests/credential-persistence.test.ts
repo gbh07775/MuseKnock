@@ -42,10 +42,11 @@ test('switching pairings keeps each rotated token usable across Worker deploymen
     try {
       const admin = await connect(new URL('/mcp', worker.url), 'MCP_ADMIN_TOKEN-test')
       try {
-        const status = await admin.callTool({ name: 'get_setup_status' })
-        assert.deepEqual(status.structuredContent, {
-          active: null, deviceConfigured: true, credentialStorageReady: key === secret, ready: false,
-        })
+        const status = (await admin.callTool({ name: 'get_setup_status' })).structuredContent as Record<string, unknown>
+        assert.deepEqual(
+          { active: status.active, deviceConfigured: status.deviceConfigured, credentialStorageReady: status.credentialStorageReady, ready: status.ready },
+          { active: null, deviceConfigured: true, credentialStorageReady: key === secret, ready: false },
+        )
         const settings = await openSettings(worker.url, admin)
         assert.equal((await settings.register('alerts', 'existing')).status, 422)
       } finally {
@@ -84,11 +85,11 @@ test('removing all three setup secrets preserves the chat, webhook ingress and r
       if (step === 0) await worker.setFixtureChat('local-vm')
       const admin = await connect(new URL('/mcp', worker.url), 'MCP_ADMIN_TOKEN-test')
       try {
-        const status = await admin.callTool({ name: 'get_setup_status' })
-        assert.deepEqual(status.structuredContent, {
-          deviceConfigured: step !== 1, credentialStorageReady: true,
-          active: step === 1 ? null : 'Notifications', ready: step !== 1,
-        })
+        const status = (await admin.callTool({ name: 'get_setup_status' })).structuredContent as Record<string, unknown>
+        assert.deepEqual(
+          { deviceConfigured: status.deviceConfigured, credentialStorageReady: status.credentialStorageReady, active: status.active, ready: status.ready },
+          { deviceConfigured: step !== 1, credentialStorageReady: true, active: step === 1 ? null : 'Notifications', ready: step !== 1 },
+        )
         const settings = await openSettings(worker.url, admin)
         await settings.register('check', 'existing')
         if (step > 0) {
@@ -150,6 +151,10 @@ test('a corrected bootstrap SDK token uses the rotated refresh token and clears 
         }
         const settings = await openSettings(worker.url, admin)
         await settings.register('check', 'existing')
+        if (step === 1) {
+          // R6 2-stage state machine: 1st 401 -> suspect; 2nd consecutive 401 via retry_device_slot confirms rejected.
+          await admin.callTool({ name: 'retry_device_slot', arguments: { slot: 'slot_a' } })
+        }
         const result = await admin.callTool({name: 'begin_muse_pairing'})
         assert.deepEqual(result.structuredContent, {state:'configured', verification:step === 1 ? 'rejected' : 'verified'})
         const managed = await admin.callTool({ name: 'begin_muse_pairing', arguments: { replace: true } })
@@ -159,7 +164,7 @@ test('a corrected bootstrap SDK token uses the rotated refresh token and clears 
     } finally { await worker.close() }
   }
   assert.deepEqual(used, [[first, 'Bearer hatch_refresh:test-initial-refresh'],
-    [first, 'Bearer hatch_refresh:rotated'], [corrected, 'Bearer hatch_refresh:rotated']])
+    [first, 'Bearer hatch_refresh:rotated'], [first, 'Bearer hatch_refresh:rotated'], [corrected, 'Bearer hatch_refresh:rotated']])
 })
 
 test('a replacement waiting for Muse keeps accepting webhooks for the current chat', async (t) => {
@@ -256,8 +261,9 @@ test('an invalid breaker configuration reports why a configured Worker cannot ac
   await worker.setFixtureChat('vm')
   const admin = await connect(new URL('/mcp', worker.url), 'MCP_ADMIN_TOKEN-test')
   t.after(() => admin.close())
-  const result = await admin.callTool({ name: 'get_setup_status' })
-  assert.deepEqual(result.structuredContent, {
-    deviceConfigured: true, credentialStorageReady: true, active: 'Notifications', ready: false, reason: 'invalid_circuit_breaker',
-  })
+  const result = (await admin.callTool({ name: 'get_setup_status' })).structuredContent as Record<string, unknown>
+  assert.deepEqual(
+    { deviceConfigured: result.deviceConfigured, credentialStorageReady: result.credentialStorageReady, active: result.active, ready: result.ready, reason: result.reason },
+    { deviceConfigured: true, credentialStorageReady: true, active: 'Notifications', ready: false, reason: 'invalid_circuit_breaker' },
+  )
 })

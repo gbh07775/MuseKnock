@@ -2,6 +2,7 @@ import type { Handler } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import { identifier } from './identifiers.ts'
 import type { Inbox, MuseBindings } from './inbox.ts'
+import { INTERNAL_SYSTEM_SOURCE_KIND } from './slot-manager.ts'
 
 export type WorkerEnv = {
   Bindings: MuseBindings & {
@@ -30,12 +31,21 @@ async function decodeText(request: Request): Promise<string> {
   const media = request.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
   const body = await request.text()
   if (media === 'application/json' || media?.endsWith('+json')) {
+    let parsed: unknown
     try {
-      JSON.parse(body)
-      return body
+      parsed = JSON.parse(body)
     } catch {
       throw new HTTPException(400, { message: 'Invalid JSON' })
     }
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      'source_kind' in parsed &&
+      (parsed as { source_kind?: unknown }).source_kind === INTERNAL_SYSTEM_SOURCE_KIND
+    ) {
+      throw new HTTPException(400, { message: 'Reserved source_kind' })
+    }
+    return body
   }
   if (media === 'application/x-www-form-urlencoded') {
     return JSON.stringify([...new URLSearchParams(body)])
